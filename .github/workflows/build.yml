@@ -1,4 +1,4 @@
-name: Build GlassTok V2
+name: Build GlassTok V3
 on:
   workflow_dispatch:
   push:
@@ -61,13 +61,13 @@ jobs:
           set -euo pipefail
           mkdir -p build
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 -fobjc-arc -fblocks -O2 -Wall -Wextra -c GlassTweakV2.m -o build/GlassTweak.o
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 -fobjc-arc -fblocks -O2 -Wall -Wextra -c GlassTweakV3.m -o build/GlassTweak.o
           xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 -O2 -Wall -Wextra -c FeedPolicy.c -o build/FeedPolicy.o
           xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 -dynamiclib build/GlassTweak.o build/FeedPolicy.o -framework UIKit -framework AVFoundation -framework Foundation -framework QuartzCore -framework CoreGraphics -Wl,-install_name,@rpath/GlassTweak.dylib -o build/GlassTweak.dylib
           file build/GlassTweak.dylib
           xcrun otool -hv build/GlassTweak.dylib
       - uses: actions/upload-artifact@v4
         with:
-          name: GlassTok-V2-arm64
+          name: GlassTok-V3-arm64
           path: build/GlassTweak.dylib
           if-no-files-found: error
