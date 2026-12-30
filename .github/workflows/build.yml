@@ -411,7 +411,7 @@ jobs:
             -O2 -Wall -Wextra -c FeedPolicy.c -o build/FeedPolicy.o
           xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
             -dynamiclib build/GlassTweak.o build/FeedPolicy.o \
-            -framework UIKit -framework AVFoundation -framework Foundation -framework QuartzCore \
+            -framework UIKit -framework AVFoundation -framework Foundation -framework QuartzCore -framework CoreGraphics \
             -Wl,-install_name,@rpath/GlassTweak.dylib -o build/GlassTweak.dylib
           file build/GlassTweak.dylib
           xcrun otool -hv build/GlassTweak.dylib
