@@ -1,0 +1,428 @@
+name: Build iOS tweak
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract original project
+        run: |
+          set -euo pipefail
+          cat > FeedPolicy.h <<'GLASS_SOURCE_END'
+          #ifndef FEED_POLICY_H
+          #define FEED_POLICY_H
+          #include <stdbool.h>
+          typedef enum { GG_NONE = 0, GG_AD = 1, GG_LIVE = 2 } GGTag;
+          GGTag GGClassifyLabel(const char *normalized);
+          bool GGShouldSkip(GGTag tag, bool ads, bool live);
+          #endif
+          GLASS_SOURCE_END
+          cat > FeedPolicy.c <<'GLASS_SOURCE_END'
+          #include "FeedPolicy.h"
+          #include <string.h>
+          GGTag GGClassifyLabel(const char *s) {
+              if (!s) return GG_NONE;
+              const char *ads[] = {"ad", "advertisement", "sponsored", "paid promotion",
+                  "реклама", "спонсируемое", "спонсировано", "жарнама", "демеушілік"};
+              const char *lives[] = {"live", "live now", "join live", "watch live",
+                  "прямой эфир", "смотреть эфир", "в эфире", "тікелей эфир"};
+              for (unsigned i=0;i<sizeof ads/sizeof *ads;i++) if (!strcmp(s,ads[i])) return GG_AD;
+              for (unsigned i=0;i<sizeof lives/sizeof *lives;i++) if (!strcmp(s,lives[i])) return GG_LIVE;
+              return GG_NONE;
+          }
+          bool GGShouldSkip(GGTag t, bool a, bool l) { return (t == GG_AD && a) || (t == GG_LIVE && l); }
+          GLASS_SOURCE_END
+          cat > test_policy.c <<'GLASS_SOURCE_END'
+          #include "FeedPolicy.h"
+          #include <assert.h>
+          #include <stdio.h>
+          int main(void) {
+              assert(GGClassifyLabel("реклама")==GG_AD);
+              assert(GGClassifyLabel("sponsored")==GG_AD);
+              assert(GGClassifyLabel("демеушілік")==GG_AD);
+              assert(GGClassifyLabel("live now")==GG_LIVE);
+              assert(GGClassifyLabel("тікелей эфир")==GG_LIVE);
+              assert(GGClassifyLabel("live music")==GG_NONE);
+              assert(GGClassifyLabel("this is sponsored by...")==GG_NONE);
+              assert(GGClassifyLabel(NULL)==GG_NONE);
+              assert(GGShouldSkip(GG_AD,true,false));
+              assert(!GGShouldSkip(GG_AD,false,true));
+              assert(GGShouldSkip(GG_LIVE,false,true));
+              assert(!GGShouldSkip(GG_LIVE,true,false));
+              puts("12 checks passed");return 0;
+          }
+          GLASS_SOURCE_END
+          cat > GlassTweak.m <<'GLASS_SOURCE_END'
+          #import <UIKit/UIKit.h>
+          #import <AVFoundation/AVFoundation.h>
+          #import <objc/runtime.h>
+          #import <QuartzCore/QuartzCore.h>
+          #import <math.h>
+          #import "FeedPolicy.h"
+
+          static NSString *const P = @"gg.glass.";
+          static NSUserDefaults *D(void) { return NSUserDefaults.standardUserDefaults; }
+          static NSString *K(NSString *s) { return [P stringByAppendingString:s]; }
+          static BOOL Flag(NSString *s) { return [D() boolForKey:K(s)]; }
+          static NSInteger Num(NSString *s) { return [D() integerForKey:K(s)]; }
+          static void SetNum(NSString *s, NSInteger n) { [D() setInteger:n forKey:K(s)]; }
+          static NSString *Norm(NSString *s) { return [[(s ?: @"") lowercaseString] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; }
+          static UIWindow *Window(void) {
+              for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                  if (scene.activationState != UISceneActivationStateForegroundActive || ![scene isKindOfClass:UIWindowScene.class]) continue;
+                  for (UIWindow *w in ((UIWindowScene *)scene).windows)
+                      if (w.isKeyWindow && !w.hidden) return w;
+              }
+              return nil;
+          }
+          static UIViewController *Top(UIViewController *v) {
+              while (v) {
+                  if (v.presentedViewController) { v=v.presentedViewController; continue; }
+                  if ([v isKindOfClass:UINavigationController.class]) {
+                      UIViewController *n=((UINavigationController *)v).visibleViewController;
+                      if (n && n!=v) {v=n; continue;}
+                  }
+                  if ([v isKindOfClass:UITabBarController.class]) {
+                      UIViewController *n=((UITabBarController *)v).selectedViewController;
+                      if (n && n!=v) {v=n; continue;}
+                  }
+                  return v;
+              }
+              return nil;
+          }
+          static BOOL Visible(UIView *v, UIWindow *w) {
+              if (!v.window || v.window != w || v.hidden || v.alpha < .05 || CGRectIsEmpty(v.bounds)) return NO;
+              for (UIView *p=v.superview;p;p=p.superview) if (p.hidden || p.alpha < .05) return NO;
+              return CGRectIntersectsRect([v convertRect:v.bounds toView:w], w.bounds);
+          }
+          static void Walk(UIView *v, NSMutableArray<UIView *> *out) {
+              if (!v || out.count>=3500) return;
+              [out addObject:v];
+              for (UIView *c in v.subviews) Walk(c,out);
+          }
+          static NSArray<UIView *> *Views(UIView *root) {
+              NSMutableArray *a=[NSMutableArray array]; Walk(root,a); return a;
+          }
+          static NSString *Mark(UIView *v) {
+              if (v.accessibilityLabel.length) return Norm(v.accessibilityLabel);
+              if ([v isKindOfClass:UILabel.class]) return Norm(((UILabel *)v).text);
+              return @"";
+          }
+          static NSArray<NSNumber *> *Rates(void) { return @[@0,@0.5,@0.75,@1,@1.25,@1.5,@2]; }
+          static float Speed(void) { NSInteger i=Num(@"speed"); return i>=0 && i<(NSInteger)Rates().count ? Rates()[i].floatValue : 0; }
+          static NSHashTable<AVPlayer *> *players;
+          static NSMapTable<AVPlayerItem *, NSArray<NSNumber *> *> *qualityOriginal;
+          static void Remember(AVPlayer *p) {
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  if (!players) players=[NSHashTable weakObjectsHashTable];
+                  [players addObject:p];
+              });
+          }
+          static void (*OrigSetRate)(AVPlayer *,SEL,float);
+          static void PatchedRate(AVPlayer *p,SEL sel,float x) {
+              float s=Speed(); Remember(p);
+              OrigSetRate(p,sel,(x>0 && s>0) ? s : x);
+          }
+          static void (*OrigPlay)(AVPlayer *,SEL);
+          static void PatchedPlay(AVPlayer *p,SEL sel) {
+              Remember(p); OrigPlay(p,sel);
+              float s=Speed();
+              if (s>0 && p.rate>0 && OrigSetRate) OrigSetRate(p,@selector(setRate:),s);
+          }
+          static void HookPlayer(void) {
+              Method m=class_getInstanceMethod(AVPlayer.class,@selector(setRate:));
+              if(m){OrigSetRate=(void (*)(AVPlayer *,SEL,float))method_getImplementation(m);method_setImplementation(m,(IMP)PatchedRate);}
+              m=class_getInstanceMethod(AVPlayer.class,@selector(play));
+              if(m){OrigPlay=(void (*)(AVPlayer *,SEL))method_getImplementation(m); method_setImplementation(m,(IMP)PatchedPlay);}
+          }
+
+          @interface GGController : NSObject
+          @property(nonatomic,strong) UIButton *bubble;
+          @property(nonatomic,strong) UIView *panel;
+          @property(nonatomic,strong) UIStackView *settings;
+          @property(nonatomic,strong) UILabel *status;
+          @property(nonatomic,strong) NSTimer *timer;
+          @property(nonatomic,strong) NSMapTable<UIView *,NSNumber *> *hiddenViews;
+          @property(nonatomic,weak) UIScrollView *feed;
+          @property(nonatomic,weak) UIWindow *window;
+          @property(nonatomic) CGFloat lastOffset;
+          @property(nonatomic) NSTimeInterval lastChange;
+          @property(nonatomic) NSUInteger skipped;
+          @property(nonatomic,copy) NSString *feedState;
+          @property(nonatomic) BOOL moving;
+          @end
+
+          @implementation GGController
+          - (instancetype)init {
+              if((self=[super init])){
+                  _hiddenViews=[NSMapTable weakToStrongObjectsMapTable];
+                  _lastOffset=-CGFLOAT_MAX; _feedState=@"Лента не выбрана";
+                  _timer=[NSTimer timerWithTimeInterval:0.65 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+                  [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
+              }return self;
+          }
+          - (void)restoreUI {
+              for(UIView *v in self.hiddenViews.keyEnumerator) v.hidden=[[self.hiddenViews objectForKey:v] boolValue];
+              [self.hiddenViews removeAllObjects];
+          }
+          - (void)installBubble:(UIWindow *)w {
+              [self.bubble removeFromSuperview]; self.window=w;
+              self.bubble=[UIButton buttonWithType:UIButtonTypeSystem];
+              self.bubble.translatesAutoresizingMaskIntoConstraints=NO;
+              self.bubble.backgroundColor=[UIColor colorWithWhite:.10 alpha:.78];
+              self.bubble.tintColor=UIColor.whiteColor;
+              self.bubble.layer.cornerRadius=21; self.bubble.layer.borderWidth=1;
+              self.bubble.layer.borderColor=[UIColor colorWithWhite:1 alpha:.36].CGColor;
+              self.bubble.layer.shadowColor=UIColor.blackColor.CGColor; self.bubble.layer.shadowOpacity=.4;
+              self.bubble.layer.shadowRadius=7; self.bubble.layer.shadowOffset=CGSizeMake(0,3);
+              [self.bubble setImage:[UIImage systemImageNamed:@"slider.horizontal.3"] forState:UIControlStateNormal];
+              self.bubble.accessibilityLabel=@"Настройки Glass";
+              [self.bubble addTarget:self action:@selector(openPanel) forControlEvents:UIControlEventTouchUpInside];
+              [w addSubview:self.bubble];
+              [NSLayoutConstraint activateConstraints:@[
+                  [self.bubble.trailingAnchor constraintEqualToAnchor:w.safeAreaLayoutGuide.trailingAnchor constant:-15],
+                  [self.bubble.topAnchor constraintEqualToAnchor:w.safeAreaLayoutGuide.topAnchor constant:55],
+                  [self.bubble.widthAnchor constraintEqualToConstant:42],[self.bubble.heightAnchor constraintEqualToConstant:42]
+              ]];
+          }
+          - (UIScrollView *)candidate:(UIWindow *)w {
+              UIScrollView *best=nil; CGFloat score=0;
+              for(UIView *v in Views(w.rootViewController.view)){
+                  if(![v isKindOfClass:UIScrollView.class] || !Visible(v,w))continue;
+                  UIScrollView *s=(UIScrollView *)v;
+                  if (!s.scrollEnabled || s.bounds.size.height<w.bounds.size.height*.62 || s.bounds.size.width<w.bounds.size.width*.75) continue;
+                  CGFloat h=s.bounds.size.height;
+                  if(s.contentSize.height<h*1.35 || s.contentSize.width>s.bounds.size.width*1.35)continue;
+                  BOOL page=s.pagingEnabled;
+                  if([s isKindOfClass:UICollectionView.class]){
+                      for(UICollectionViewCell *c in ((UICollectionView *)s).visibleCells)
+                          if(c.bounds.size.height>=h*.72)page=YES;
+                  }
+                  if([s isKindOfClass:UITableView.class]){
+                      for(UITableViewCell *c in ((UITableView *)s).visibleCells)
+                          if(c.bounds.size.height>=h*.72)page=YES;
+                  }
+                  if(!page)continue;
+                  CGFloat a=h*s.bounds.size.width;
+                  if(a>score){best=s;score=a;}
+              }return best;
+          }
+          - (UIView *)currentCell:(UIScrollView *)s {
+              NSArray *cells=nil;
+              if([s isKindOfClass:UICollectionView.class])cells=((UICollectionView *)s).visibleCells;
+              if([s isKindOfClass:UITableView.class])cells=((UITableView *)s).visibleCells;
+              if(!cells.count)return nil;
+              UIView *best=nil; CGFloat max=0;
+              for(UIView *c in cells){
+                  CGRect r=CGRectIntersection([c convertRect:c.bounds toView:s],s.bounds);
+                  CGFloat a=CGRectIsNull(r)?0:r.size.width*r.size.height;
+                  if(a>max){max=a;best=c;}
+              }
+              return best;
+          }
+          - (BOOL)advance {
+              UIScrollView *s=self.feed;
+              if(!s || s.dragging || s.decelerating || s.tracking || self.moving || self.panel)return NO;
+              CGFloat max=MAX(-s.adjustedContentInset.top,s.contentSize.height-s.bounds.size.height+s.adjustedContentInset.bottom);
+              CGFloat y=MIN(max,s.contentOffset.y+s.bounds.size.height);
+              if(y-s.contentOffset.y<24)return NO;
+              self.moving=YES; self.lastChange=NSProcessInfo.processInfo.systemUptime;
+              [s setContentOffset:CGPointMake(s.contentOffset.x,y) animated:YES];
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(.7*NSEC_PER_SEC)),dispatch_get_main_queue(),^{self.moving=NO;});
+              return YES;
+          }
+          - (void)selectFeed {
+              [self closePanel]; UIWindow *w=Window();
+              self.feed=w?[self candidate:w]:nil;
+              self.lastOffset=-CGFLOAT_MAX;
+              self.feedState=self.feed?@"Лента выбрана":@"Лента не найдена — открой полноэкранное видео";
+              [self openPanel];
+          }
+          - (void)applyQuality {
+              if(!qualityOriginal)qualityOriginal=[NSMapTable weakToStrongObjectsMapTable];
+              NSInteger q=Num(@"quality");
+              for(AVPlayer *p in players.allObjects){
+                  AVPlayerItem *i=p.currentItem; if(!i)continue;
+                  NSArray<NSNumber *> *o=[qualityOriginal objectForKey:i];
+                  if(q==0){
+                      if(o){i.preferredPeakBitRate=o[0].doubleValue;i.preferredMaximumResolution=CGSizeMake(o[1].doubleValue,o[2].doubleValue);[qualityOriginal removeObjectForKey:i];}
+                      continue;
+                  }
+                  if(!o){ CGSize old=i.preferredMaximumResolution;[qualityOriginal setObject:@[@(i.preferredPeakBitRate),@(old.width),@(old.height)] forKey:i];}
+                  if(q==1){i.preferredPeakBitRate=1500000;i.preferredMaximumResolution=CGSizeMake(1280,1280);}
+                  else if(q==2){i.preferredPeakBitRate=4500000;i.preferredMaximumResolution=CGSizeMake(1920,1920);}
+                  else {i.preferredPeakBitRate=0;i.preferredMaximumResolution=CGSizeZero;}
+              }
+          }
+          - (void)tick {
+              UIWindow *w=Window();
+              if(!w || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive)return;
+              if(self.window!=w){[self restoreUI];[self closePanel];self.feed=nil;[self installBubble:w];}
+              if(self.bubble.superview==w)[w bringSubviewToFront:self.bubble];
+              [self applyQuality];
+              if(self.panel){[w bringSubviewToFront:self.panel];[self refreshStatus];return;}
+              UIScrollView *s=self.feed;
+              if(!s || !Visible(s,w) || w.rootViewController.presentedViewController){
+                  if(s && !Visible(s,w)){self.feed=nil;self.feedState=@"Лента потеряна — выбери снова";}
+                  [self restoreUI]; return;
+              }
+              CGFloat y=s.contentOffset.y; NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+              if(fabs(y-self.lastOffset)>12){[self restoreUI];self.lastOffset=y;self.lastChange=now;}
+              if(s.dragging || s.decelerating || s.tracking || self.moving)return;
+              UIView *cell=[self currentCell:s]; NSArray<UIView *> *nodes=cell?Views(cell):@[];
+              BOOL skip=NO;
+              for(UIView *v in nodes){
+                  if(!Visible(v,w))continue;
+                  if(v.bounds.size.height>80 || v.bounds.size.width>s.bounds.size.width*.65)continue;
+                  GGTag tag=GGClassifyLabel(Mark(v).UTF8String);
+                  if(GGShouldSkip(tag,Flag(@"ads"),Flag(@"live"))){skip=YES;break;}
+              }
+              if(skip && now-self.lastChange>1.0){
+                  if([self advance]) self.skipped++;
+                  return;
+              }
+              if(Flag(@"hide")){
+                  NSSet *labels=[NSSet setWithArray:@[@"like",@"comment",@"comments",@"share",@"favorite",@"favorites",@"лайк",@"нравится",@"комментарии",@"поделиться",@"избранное",@"ұнату",@"бөлісу"]];
+                  for(UIView *v in nodes)
+                      if(Visible(v,w) && ([v isKindOfClass:UIControl.class] || (v.accessibilityTraits&UIAccessibilityTraitButton)) && [labels containsObject:Mark(v)] && ![self.hiddenViews objectForKey:v]){
+                          [self.hiddenViews setObject:@(v.hidden) forKey:v];v.hidden=YES;
+                      }
+              }else [self restoreUI];
+              if(Flag(@"auto") && now-self.lastChange>=MAX(5,Num(@"interval"))) [self advance];
+          }
+          - (UILabel *)label:(NSString *)text size:(CGFloat)size bold:(BOOL)bold {
+              UILabel *l=[UILabel new];l.text=text;l.textColor=UIColor.whiteColor;l.numberOfLines=0;
+              l.font=bold?[UIFont systemFontOfSize:size weight:UIFontWeightSemibold]:[UIFont systemFontOfSize:size];return l;
+          }
+          - (UIButton *)action:(NSString *)name selector:(SEL)sel {
+              UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
+              [b setTitle:name forState:UIControlStateNormal]; b.tintColor=UIColor.whiteColor;
+              b.backgroundColor=[UIColor colorWithWhite:1 alpha:.12];b.layer.cornerRadius=12;
+              b.titleLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+              [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+              [b.heightAnchor constraintGreaterThanOrEqualToConstant:44].active=YES;
+              return b;
+          }
+          - (void)addSwitch:(NSString *)name key:(NSString *)key {
+              UIStackView *row=[[UIStackView alloc] initWithArrangedSubviews:@[[self label:name size:15 bold:NO]]];
+              row.axis=UILayoutConstraintAxisHorizontal;row.alignment=UIStackViewAlignmentCenter;row.spacing=8;
+              UISwitch *s=[UISwitch new]; s.accessibilityIdentifier=key;s.on=Flag(key);s.onTintColor=[UIColor colorWithRed:.26 green:.72 blue:.84 alpha:1];
+              [s addTarget:self action:@selector(changeSwitch:) forControlEvents:UIControlEventValueChanged];
+              [row addArrangedSubview:s];[self.settings addArrangedSubview:row];
+          }
+          - (void)changeSwitch:(UISwitch *)s {SetNum(s.accessibilityIdentifier,s.on);if(!Flag(@"hide"))[self restoreUI];self.lastChange=NSProcessInfo.processInfo.systemUptime;}
+          - (void)segment:(NSString *)title key:(NSString *)key values:(NSArray *)values {
+              [self.settings addArrangedSubview:[self label:title size:13 bold:YES]];
+              UISegmentedControl *s=[[UISegmentedControl alloc] initWithItems:values];s.accessibilityIdentifier=key;
+              s.selectedSegmentIndex=MIN(MAX(Num(key),0),(NSInteger)values.count-1);
+              [s setTitleTextAttributes:@{NSForegroundColorAttributeName:UIColor.whiteColor} forState:UIControlStateNormal];
+              [s setTitleTextAttributes:@{NSForegroundColorAttributeName:UIColor.blackColor} forState:UIControlStateSelected];
+              s.selectedSegmentTintColor=[UIColor colorWithWhite:1 alpha:.86];
+              [s addTarget:self action:@selector(changeSegment:) forControlEvents:UIControlEventValueChanged];[self.settings addArrangedSubview:s];
+          }
+          - (void)changeSegment:(UISegmentedControl *)s {
+              SetNum(s.accessibilityIdentifier,s.selectedSegmentIndex);
+              if([s.accessibilityIdentifier isEqualToString:@"speed"]){
+                  float speed=Speed();for(AVPlayer *p in players.allObjects)if(p.rate>0 && OrigSetRate)OrigSetRate(p,@selector(setRate:),speed>0?speed:1);
+              } [self applyQuality];
+          }
+          - (void)changeInterval:(UISlider *)s {SetNum(@"interval",(NSInteger)roundf(s.value));[self refreshStatus];}
+          - (void)refreshStatus {
+              NSString *version=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+              self.status.text=[NSString stringWithFormat:@"TikTok %@ · %@\nЛента: %@ · пропущено: %lu\nAVPlayer: %lu · интервал: %ld с",version,self.feedState,self.feed?NSStringFromClass(self.feed.class):@"—",(unsigned long)self.skipped,(unsigned long)players.allObjects.count,(long)MAX(5,Num(@"interval"))];
+          }
+          - (void)closePanel {[self.panel removeFromSuperview];self.panel=nil;self.settings=nil;self.status=nil;self.lastChange=NSProcessInfo.processInfo.systemUptime;}
+          - (void)openPanel {
+              if(self.panel){[self closePanel];return;}
+              UIWindow *w=Window();if(!w)return;
+              UIView *back=[UIView new];back.translatesAutoresizingMaskIntoConstraints=NO;back.backgroundColor=[UIColor colorWithWhite:0 alpha:.42];
+              [w addSubview:back];self.panel=back;
+              [NSLayoutConstraint activateConstraints:@[[back.leadingAnchor constraintEqualToAnchor:w.leadingAnchor],[back.trailingAnchor constraintEqualToAnchor:w.trailingAnchor],[back.topAnchor constraintEqualToAnchor:w.topAnchor],[back.bottomAnchor constraintEqualToAnchor:w.bottomAnchor]]];
+              UIVisualEffectView *glass=[[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+              glass.translatesAutoresizingMaskIntoConstraints=NO;glass.layer.cornerRadius=26;glass.layer.cornerCurve=kCACornerCurveContinuous;glass.clipsToBounds=YES;glass.layer.borderColor=[UIColor colorWithWhite:1 alpha:.32].CGColor;glass.layer.borderWidth=1;
+              [back addSubview:glass];
+              NSLayoutConstraint *width=[glass.widthAnchor constraintEqualToConstant:380];width.priority=UILayoutPriorityDefaultHigh;
+              [NSLayoutConstraint activateConstraints:@[width,[glass.centerXAnchor constraintEqualToAnchor:back.centerXAnchor],[glass.leadingAnchor constraintGreaterThanOrEqualToAnchor:back.leadingAnchor constant:15],[glass.trailingAnchor constraintLessThanOrEqualToAnchor:back.trailingAnchor constant:-15],[glass.topAnchor constraintEqualToAnchor:back.safeAreaLayoutGuide.topAnchor constant:12],[glass.bottomAnchor constraintEqualToAnchor:back.safeAreaLayoutGuide.bottomAnchor constant:-12]]];
+              UIScrollView *scroll=[UIScrollView new];scroll.translatesAutoresizingMaskIntoConstraints=NO;[glass.contentView addSubview:scroll];
+              [NSLayoutConstraint activateConstraints:@[[scroll.leadingAnchor constraintEqualToAnchor:glass.contentView.leadingAnchor],[scroll.trailingAnchor constraintEqualToAnchor:glass.contentView.trailingAnchor],[scroll.topAnchor constraintEqualToAnchor:glass.contentView.topAnchor],[scroll.bottomAnchor constraintEqualToAnchor:glass.contentView.bottomAnchor]]];
+              self.settings=[UIStackView new];self.settings.axis=UILayoutConstraintAxisVertical;self.settings.spacing=12;self.settings.translatesAutoresizingMaskIntoConstraints=NO;[scroll addSubview:self.settings];
+              [NSLayoutConstraint activateConstraints:@[[self.settings.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16],[self.settings.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-18],[self.settings.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:16],[self.settings.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-16],[self.settings.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32]]];
+              [self.settings addArrangedSubview:[self label:@"Glass · Video tools" size:25 bold:YES]];
+              [self.settings addArrangedSubview:[self action:@"Готово" selector:@selector(closePanel)]];
+              self.status=[self label:@"" size:12 bold:NO];[self.settings addArrangedSubview:self.status];[self refreshStatus];
+              [self.settings addArrangedSubview:[self action:@"Выбрать текущую ленту" selector:@selector(selectFeed)]];
+              [self addSwitch:@"Пропуск помеченной рекламы" key:@"ads"];
+              [self addSwitch:@"Пропуск LIVE" key:@"live"];
+              [self addSwitch:@"Автоматическая прокрутка" key:@"auto"];
+              [self addSwitch:@"Скрыть распознанные кнопки" key:@"hide"];
+              [self.settings addArrangedSubview:[self label:@"Интервал прокрутки (5–60 секунд)" size:13 bold:YES]];
+              UISlider *slider=[UISlider new];slider.minimumValue=5;slider.maximumValue=60;slider.value=MAX(5,Num(@"interval"));[slider addTarget:self action:@selector(changeInterval:) forControlEvents:UIControlEventValueChanged];[self.settings addArrangedSubview:slider];
+              [self segment:@"Скорость (AVPlayer)" key:@"speed" values:@[@"Авто",@"0.5",@"0.75",@"1",@"1.25",@"1.5",@"2"]];
+              [self segment:@"Профиль качества (HLS/AVPlayer)" key:@"quality" values:@[@"Авто",@"Эконом",@"HD",@"Макс"]];
+              [self.settings addArrangedSubview:[self action:@"Сохранить видео" selector:@selector(saveVideo)]];
+              [self.settings addArrangedSubview:[self label:@"Экспериментальный режим. Выбери ленту на экране видео. Пропуск работает только при распознанной метке. Скорость и качество зависят от плеера." size:12 bold:NO]];
+              [self.settings addArrangedSubview:[self action:@"Сбросить настройки" selector:@selector(reset)]];
+          }
+          - (void)reset {
+              for(NSString *k in @[@"ads",@"live",@"auto",@"hide",@"speed",@"quality"])[D() removeObjectForKey:K(k)];
+              SetNum(@"interval",15);[self restoreUI];[self applyQuality];
+              for(AVPlayer *p in players.allObjects)if(p.rate>0 && OrigSetRate)OrigSetRate(p,@selector(setRate:),1);
+              self.feed=nil;self.feedState=@"Лента не выбрана";[self closePanel];[self openPanel];
+          }
+          - (void)saveVideo {
+              [self closePanel]; UIWindow *w=Window(); UIViewController *vc=Top(w.rootViewController);
+              if(!vc)return;
+              // Intentionally use the official TikTok Save Video action when it is already exposed.
+              NSSet *names=[NSSet setWithArray:@[@"save video",@"сохранить видео",@"скачать видео",@"видеоны сақтау"]];
+              for(UIView *v in Views(w.rootViewController.view)){
+                  if(!Visible(v,w)||![names containsObject:Mark(v)])continue;
+                  if([v isKindOfClass:UIButton.class]){[(UIButton *)v sendActionsForControlEvents:UIControlEventTouchUpInside];return;}
+                  if([v accessibilityActivate])return;
+              }
+              UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Сохранение видео" message:@"Открой в TikTok меню «Поделиться» → «Сохранить видео». Если кнопка уже доступна, Glass может вызвать её. Видео с запрещённым скачиванием не извлекается." preferredStyle:UIAlertControllerStyleAlert];
+              [a addAction:[UIAlertAction actionWithTitle:@"Понятно" style:UIAlertActionStyleDefault handler:nil]];[vc presentViewController:a animated:YES completion:nil];
+          }
+          @end
+          static GGController *controller;
+          __attribute__((constructor)) static void GGInit(void) {
+              @autoreleasepool {
+                  NSString *bid=NSBundle.mainBundle.bundleIdentifier;
+                  if(![bid isEqualToString:@"com.zhiliaoapp.musically"])return;
+                  [D() registerDefaults:@{K(@"interval"):@15}];
+                  HookPlayer();
+                  dispatch_async(dispatch_get_main_queue(),^{controller=[GGController new];});
+              }
+          }
+          GLASS_SOURCE_END
+          cat > build.sh <<'GLASS_SOURCE_END'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          mkdir -p build
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -c GlassTweak.m -o build/GlassTweak.o
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -O2 -Wall -Wextra -c FeedPolicy.c -o build/FeedPolicy.o
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -dynamiclib build/GlassTweak.o build/FeedPolicy.o \
+            -framework UIKit -framework AVFoundation -framework Foundation -framework QuartzCore \
+            -Wl,-install_name,@rpath/GlassTweak.dylib -o build/GlassTweak.dylib
+          file build/GlassTweak.dylib
+          xcrun otool -hv build/GlassTweak.dylib
+          GLASS_SOURCE_END
+          chmod +x build.sh
+      - name: Test label policy
+        run: cc -Wall -Wextra -Werror FeedPolicy.c test_policy.c -o /tmp/glass-test && /tmp/glass-test
+      - name: Build arm64 dylib
+        run: bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GlassTweak-arm64
+          path: build/GlassTweak.dylib
+          if-no-files-found: error
